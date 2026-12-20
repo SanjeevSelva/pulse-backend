@@ -1,6 +1,6 @@
 import time
 from contextlib import asynccontextmanager
-from datetime import date as date_type
+from datetime import date as date_type, timedelta
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -40,6 +40,7 @@ app.add_middleware(
 # API-Football plans have a daily request limit, so reuse results for a
 # while instead of calling the API on every page load.
 TODAY_CACHE_SECONDS = 30 * 60
+FUTURE_CACHE_SECONDS = 6 * 60 * 60  # tomorrow's list barely changes; voting reads it often
 _today_cache = {}  # date -> {"data", "fetched_at"}
 
 
@@ -73,9 +74,14 @@ class FavoriteTeam(BaseModel):
 
 
 class ProfileUpdate(BaseModel):
-    favorite_team: FavoriteTeam | None = None
+    favorite_teams: list[FavoriteTeam] | None = None  # [] = no favorites
     auto_notify: bool | None = None
     window_minutes: int | None = None
+    onboarded: bool | None = None
+
+
+class Vote(BaseModel):
+    fixture_id: int
 
 
 class Subscribe(BaseModel):
@@ -120,9 +126,10 @@ def update_me(body: ProfileUpdate, user=Depends(current_user)):
     try:
         return users.update(
             user["id"],
-            favorite_team=body.favorite_team.model_dump() if body.favorite_team else None,
+            favorite_teams=None if body.favorite_teams is None else [t.model_dump() for t in body.favorite_teams],
             auto_notify=body.auto_notify,
             window_minutes=body.window_minutes,
+            onboarded=body.onboarded,
         )
     except UserError as e:
         raise _user_error(e)
@@ -205,21 +212,12 @@ def health():
     return {"status": "ok"}
 
 
-@app.get("/fixtures/today")
-def fixtures_today(date: date_type | None = None):
-    """All of a day's matches (one API request, then cached for 30 minutes).
-
-    Open to guests, so only yesterday, today and tomorrow are allowed: that
-    caps how many requests strangers can cause. Kickoff times are returned as
-    timestamps, so the app shows them in the viewer's own timezone.
-    """
-    today = date_type.today()
-    day = date or today
-    if abs((day - today).days) > 1:
-        raise HTTPException(status_code=400, detail="Only yesterday, today or tomorrow.")
+def _fixtures_for(day):
+    """A day's matches: one API request, then cached (30 min; 6 h for future days)."""
     key = day.isoformat()
+    ttl = FUTURE_CACHE_SECONDS if day > date_type.today() else TODAY_CACHE_SECONDS
     cached = _today_cache.get(key)
-    if cached is None or time.time() - cached["fetched_at"] > TODAY_CACHE_SECONDS:
+    if cached is None or time.time() - cached["fetched_at"] > ttl:
         try:
             fixtures, remaining = api_get("/fixtures", {"date": key})
         except ApiFootballError as e:
@@ -230,3 +228,56 @@ def fixtures_today(date: date_type | None = None):
         }
         _today_cache[key] = cached
     return cached["data"]
+
+
+@app.get("/fixtures/today")
+def fixtures_today(date: date_type | None = None):
+    """All of a day's matches.
+
+    Open to guests, so only yesterday, today and tomorrow are allowed: that
+    caps how many requests strangers can cause. Kickoff times are returned as
+    timestamps, so the app shows them in the viewer's own timezone.
+    """
+    today = date_type.today()
+    day = date or today
+    if abs((day - today).days) > 1:
+        raise HTTPException(status_code=400, detail="Only yesterday, today or tomorrow.")
+    return _fixtures_for(day)
+
+
+# ---------- Voting for tomorrow's streamed match ----------
+
+def _vote_day():
+    return date_type.today() + timedelta(days=1)
+
+
+@app.get("/votes")
+def vote_standings(user=Depends(optional_user)):
+    """Tomorrow's vote: standings, this user's vote, and whether it's decided.
+    The most votes doesn't decide it on its own: the owner picks with feature.py."""
+    day = _vote_day()
+    by_id = {f["id"]: f for f in _fixtures_for(day)["fixtures"]}
+    tally = users.tally(day.isoformat())
+    streamed = [e["fixture_id"] for e in featured.entries() if e["fixture_id"] in by_id]
+    return {
+        "date": day.isoformat(),
+        "total_votes": sum(n for _, n in tally),
+        "standings": [{"fixture": by_id[fid], "votes": n} for fid, n in tally if fid in by_id],
+        "my_vote": users.my_vote(user["id"], day.isoformat()) if user else None,
+        "decided": by_id[streamed[0]] if streamed else None,
+    }
+
+
+@app.post("/votes")
+def cast_vote(body: Vote, user=Depends(current_user)):
+    day = _vote_day()
+    if body.fixture_id not in {f["id"] for f in _fixtures_for(day)["fixtures"]}:
+        raise HTTPException(status_code=400, detail="You can only vote for one of tomorrow's matches.")
+    users.vote(user["id"], day.isoformat(), body.fixture_id)
+    return vote_standings(user)
+
+
+@app.delete("/votes")
+def remove_vote(user=Depends(current_user)):
+    users.remove_vote(user["id"], _vote_day().isoformat())
+    return vote_standings(user)

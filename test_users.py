@@ -4,7 +4,7 @@ Accounts, subscriptions and alert windows. No API requests."""
 import unittest
 
 from momentum import MomentumTracker, Snapshot, TeamStats, rules_for, MOMENTUM, NOT_LOCKED_IN
-from users import UserError, Users, alert_status
+from users import UserError, Users, alert_status, favorite_side
 
 FIXTURE = {"teams": {"home": {"id": 42, "name": "Arsenal"}, "away": {"id": 33, "name": "Manchester United"}}}
 ARSENAL = {"id": 42, "name": "Arsenal", "logo": None}
@@ -53,8 +53,8 @@ class AccountTests(unittest.TestCase):
         token, user = self.users.sign_up("fan@example.com", "goodpassword")
         self.assertIsNone(user["auto_notify"])  # not asked yet
         self.assertEqual(user["window_minutes"], 10)
-        user = self.users.update(user["id"], favorite_team=ARSENAL, auto_notify=True, window_minutes=5)
-        self.assertEqual(user["favorite_team"]["name"], "Arsenal")
+        user = self.users.update(user["id"], favorite_teams=[ARSENAL, CHELSEA], auto_notify=True, window_minutes=5)
+        self.assertEqual([t["name"] for t in user["favorite_teams"]], ["Arsenal", "Chelsea"])
         self.assertTrue(user["auto_notify"])
         self.assertEqual(user["window_minutes"], 5)
         with self.assertRaises(UserError):
@@ -63,7 +63,7 @@ class AccountTests(unittest.TestCase):
 
 class AlertStatusTests(unittest.TestCase):
     def user(self, favorite=None, auto=None):
-        return {"favorite_team": favorite, "auto_notify": auto}
+        return {"favorite_teams": [favorite] if favorite else [], "auto_notify": auto}
 
     def test_auto_notify_signs_up_for_favorite_team(self):
         s = alert_status(self.user(ARSENAL, True), FIXTURE, None)
@@ -85,6 +85,15 @@ class AlertStatusTests(unittest.TestCase):
         self.assertFalse(declined["subscribed"])
         self.assertFalse(declined["ask"])
 
+    def test_both_teams_favorite(self):
+        user = {"favorite_teams": [ARSENAL, {"id": 33, "name": "Manchester United"}], "auto_notify": True}
+        self.assertEqual(favorite_side(user, FIXTURE), "both")
+        self.assertEqual(alert_status(user, FIXTURE, None)["team"], "both")
+
+    def test_no_favorites_is_asked(self):
+        s = alert_status({"favorite_teams": [], "auto_notify": None}, FIXTURE, None)
+        self.assertEqual(s, {"subscribed": False, "team": "both", "auto": False, "ask": True})
+
     def test_subscribe_and_decline(self):
         users = Users(":memory:")
         _, u = users.sign_up("fan@example.com", "goodpassword")
@@ -94,6 +103,57 @@ class AlertStatusTests(unittest.TestCase):
         self.assertEqual(users.subscription(u["id"], 1557517)["declined"], 1)
         users.subscribe(u["id"], 1557517, "both")  # changed their mind
         self.assertEqual(users.subscription(u["id"], 1557517), {"team": "both", "declined": 0})
+
+
+class FavoritesAndVotesTests(unittest.TestCase):
+    def setUp(self):
+        self.users = Users(":memory:")
+        _, self.a = self.users.sign_up("a@example.com", "goodpassword")
+        _, self.b = self.users.sign_up("b@example.com", "goodpassword")
+        _, self.c = self.users.sign_up("c@example.com", "goodpassword")
+
+    def test_no_favorites_and_clearing(self):
+        u = self.users.update(self.a["id"], favorite_teams=[ARSENAL], onboarded=True)
+        self.assertEqual(len(u["favorite_teams"]), 1)
+        self.assertTrue(u["onboarded"])
+        u = self.users.update(self.a["id"], favorite_teams=[])
+        self.assertEqual(u["favorite_teams"], [])
+        u = self.users.update(self.a["id"], window_minutes=15)  # leaves favorites alone
+        self.assertEqual(u["favorite_teams"], [])
+
+    def test_new_users_not_onboarded(self):
+        self.assertFalse(self.a["onboarded"])
+
+    def test_votes_tally_and_change(self):
+        day = "2026-12-21"
+        self.users.vote(self.a["id"], day, 100)
+        self.users.vote(self.b["id"], day, 100)
+        self.users.vote(self.c["id"], day, 200)
+        self.assertEqual(self.users.tally(day), [(100, 2), (200, 1)])
+        self.users.vote(self.a["id"], day, 200)  # changed their mind
+        self.assertEqual(self.users.tally(day), [(200, 2), (100, 1)])
+        self.assertEqual(self.users.my_vote(self.a["id"], day), 200)
+        self.users.remove_vote(self.a["id"], day)
+        self.assertIsNone(self.users.my_vote(self.a["id"], day))
+        self.assertEqual(self.users.tally("2026-12-22"), [])
+
+    def test_old_single_favorite_migrates(self):
+        import os, sqlite3, tempfile
+        path = os.path.join(tempfile.mkdtemp(), "old.db")
+        old = sqlite3.connect(path)
+        old.executescript(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, password_hash BLOB, salt BLOB,"
+            " created_at REAL, favorite_team_id INTEGER, favorite_team_name TEXT, favorite_team_logo TEXT,"
+            " auto_notify INTEGER, window_minutes INTEGER NOT NULL DEFAULT 10);"
+            "INSERT INTO users VALUES (1, 'old@example.com', x'00', x'00', 0, 42, 'Arsenal', NULL, 1, 10);"
+        )
+        old.commit()
+        old.close()
+        users = Users(path)
+        row = users.db.execute("SELECT * FROM users WHERE id = 1").fetchone()
+        u = users._public(row)
+        self.assertEqual([t["name"] for t in u["favorite_teams"]], ["Arsenal"])
+        self.assertTrue(u["onboarded"])
 
 
 def snap(minute, **home):
