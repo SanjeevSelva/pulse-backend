@@ -11,15 +11,16 @@ class ApiFootballError(Exception):
     pass
 
 
-def get_live_fixtures():
+def api_get(path, params):
+    """Call API-Football. Returns (response list, requests remaining today or None)."""
     if not API_KEY:
         raise ApiFootballError("API_FOOTBALL_KEY is not set (check your .env file)")
 
     headers = {"x-apisports-key": API_KEY}
     try:
         response = requests.get(
-            f"{BASE_URL}/fixtures",
-            params={"live": "all"},
+            f"{BASE_URL}{path}",
+            params=params,
             headers=headers,
             timeout=10,
         )
@@ -32,7 +33,24 @@ def get_live_fixtures():
     # reporting them in the "errors" field instead.
     if data.get("errors"):
         raise ApiFootballError(f"API-Football returned errors: {data['errors']}")
-    return data.get("response", [])
+
+    remaining = response.headers.get("x-ratelimit-requests-remaining")
+    remaining = int(remaining) if remaining and remaining.isdigit() else None
+    return data.get("response", []), remaining
+
+
+def get_live_fixtures():
+    fixtures, _ = api_get("/fixtures", {"live": "all"})
+    return fixtures
+
+
+def get_fixture(fixture_id):
+    """One match, including its live statistics. Costs one request.
+    Returns (fixture, requests remaining today or None)."""
+    fixtures, remaining = api_get("/fixtures", {"id": fixture_id})
+    if not fixtures:
+        raise ApiFootballError(f"No fixture found with id {fixture_id}")
+    return fixtures[0], remaining
 
 
 if __name__ == "__main__":
