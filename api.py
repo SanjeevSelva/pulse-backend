@@ -40,7 +40,7 @@ app.add_middleware(
 # API-Football plans have a daily request limit, so reuse results for a
 # while instead of calling the API on every page load.
 TODAY_CACHE_SECONDS = 30 * 60
-_today_cache = {}  # (date, timezone) -> {"data", "fetched_at"}
+_today_cache = {}  # date -> {"data", "fetched_at"}
 
 
 # ---------- Auth ----------
@@ -180,8 +180,7 @@ def unsubscribe(fixture_id: int, user=Depends(current_user)):
 
 @app.get("/matches/{fixture_id}")
 def match_state(fixture_id: int, user=Depends(optional_user)):
-    if fixture_id != DEMO_FIXTURE_ID and user is None:
-        raise HTTPException(status_code=401, detail="Please log in.")
+    """Open to guests too; logged-in users also get their alert settings."""
     state = registry.get(fixture_id)
     if state is None:
         raise HTTPException(status_code=404, detail="Alerts aren't available for this match.")
@@ -207,18 +206,22 @@ def health():
 
 
 @app.get("/fixtures/today")
-def fixtures_today(
-    date: date_type | None = None,
-    tz: str = Query("UTC", description="IANA timezone, e.g. America/Chicago"),
-    user=Depends(current_user),
-):
-    """All of a day's matches (one API request, then cached for 30 minutes)."""
-    day = (date or date_type.today()).isoformat()
-    key = (day, tz)
+def fixtures_today(date: date_type | None = None):
+    """All of a day's matches (one API request, then cached for 30 minutes).
+
+    Open to guests, so only yesterday, today and tomorrow are allowed: that
+    caps how many requests strangers can cause. Kickoff times are returned as
+    timestamps, so the app shows them in the viewer's own timezone.
+    """
+    today = date_type.today()
+    day = date or today
+    if abs((day - today).days) > 1:
+        raise HTTPException(status_code=400, detail="Only yesterday, today or tomorrow.")
+    key = day.isoformat()
     cached = _today_cache.get(key)
     if cached is None or time.time() - cached["fetched_at"] > TODAY_CACHE_SECONDS:
         try:
-            fixtures, remaining = api_get("/fixtures", {"date": day, "timezone": tz})
+            fixtures, remaining = api_get("/fixtures", {"date": key})
         except ApiFootballError as e:
             raise HTTPException(status_code=502, detail=str(e))
         cached = {
