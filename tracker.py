@@ -1,4 +1,4 @@
-"""Follow one live match and notify when the chosen team(s) get momentum.
+"""Follow one live match and send alerts (momentum, spicy, not locked in).
 
 Usage:
     python tracker.py --fixture 1557517 --team both
@@ -16,11 +16,19 @@ import time
 from pathlib import Path
 
 from main import ApiFootballError, get_fixture
+from messages import MessageWriter
 from momentum import (
+    DEFAULT_WINDOW,
+    MOMENTUM,
+    NOT_LOCKED_IN,
+    SPICY,
+    Alert,
     MomentumTracker,
     Snapshot,
-    describe,
+    TeamStats,
+    Window,
     parse_team_stats,
+    rules_for,
     wants_alert,
 )
 
@@ -35,24 +43,52 @@ MAX_INTERVAL_SECONDS = 3 * 60
 DATA_DIR = Path(__file__).parent / "data"
 
 
-def notify(title, message):
-    print(f"\n*** {message} ***\n", flush=True)
+USE_COLOR = sys.stdout.isatty()
+ALERT_COLORS = {MOMENTUM: "38;5;208", SPICY: "38;5;196"}  # orange, red
+NOT_LOCKED_IN_COLOR = "38;5;111"  # soft blue
+
+
+def paint(text, code):
+    return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+
+
+def show_card(n):
+    """Print an alert as a colored card in the terminal."""
+    color = ALERT_COLORS.get(n.kind, NOT_LOCKED_IN_COLOR)
+    bar = paint("┃", color)
+    print(f"\n  {bar} {paint(n.title, '1;' + color)}\n"
+          f"  {bar} {n.subtitle}\n"
+          f"  {bar} {paint(n.body, '2')}\n", flush=True)
+
+
+def notify(n):
+    """Show the alert in the terminal and as a Mac notification."""
+    show_card(n)
     if sys.platform == "darwin":
         try:
             subprocess.run(
                 [
                     "osascript",
                     "-e", "on run argv",
-                    "-e", "display notification (item 2 of argv) with title (item 1 of argv) sound name \"Glass\"",
+                    "-e", "display notification (item 3 of argv) with title (item 1 of argv) "
+                          "subtitle (item 2 of argv) sound name (item 4 of argv)",
                     "-e", "end run",
-                    title,
-                    message,
+                    n.title, n.subtitle, n.body, n.sound,
                 ],
                 check=False,
                 timeout=5,
             )
         except (OSError, subprocess.SubprocessError):
             pass
+
+
+def status_line(minute_label, names, h, a, left):
+    def team(name, s):
+        poss = f"{s.possession:.0f}%" if s.possession is not None else "–"
+        return (f"{paint(name, '1')} {s.shots} sh · {s.corners} cor · {poss} · "
+                f"{s.fouls} fls · {s.offsides} off")
+    return (f"{paint(minute_label.rjust(6), '1;38;5;114')}  {team(names['home'], h)}  "
+            f"{paint('│', '2')}  {team(names['away'], a)}  {paint(left, '2')}")
 
 
 def minutes_of_play_left(status, elapsed):
@@ -94,8 +130,21 @@ def stats_by_side(fixture):
 
 
 def run(fixture_id, preference, min_interval=60, reserve=3,
-        fetch=get_fixture, sleep=time.sleep, clock=time.time, log_dir=DATA_DIR):
-    tracker = MomentumTracker()
+        fetch=get_fixture, sleep=time.sleep, clock=time.time, log_dir=DATA_DIR,
+        desktop=True, on_update=None, on_alert=None, windows=(DEFAULT_WINDOW,)):
+    """Follow a match until it ends.
+
+    windows: alert windows in minutes (5, 10, 15). All are worked out from the
+        same checks, so extra windows cost no extra requests.
+    desktop: show alerts for `preference` (first window only) in the terminal
+        and as Mac notifications.
+    on_update(fixture, remaining, stats): called after every check; stats is
+        {minutes: {side: Window}}, or None before stats are available.
+    on_alert(alert, notification): called for every alert, whatever the preference.
+    """
+    trackers = {m: MomentumTracker(rules_for(m)) for m in windows}
+    writers = {m: MessageWriter() for m in windows}
+    desktop_window = windows[0]
     log_dir.mkdir(exist_ok=True)
     log_path = log_dir / f"{fixture_id}.jsonl"
 
@@ -111,6 +160,8 @@ def run(fixture_id, preference, min_interval=60, reserve=3,
             print(f"Request failed: {e}. Retrying in 60s.", flush=True)
             sleep(60)
             continue
+        if on_update:
+            on_update(fixture, remaining, None)
 
         now = clock()
         status_info = fixture["fixture"]["status"]
@@ -177,16 +228,24 @@ def run(fixture_id, preference, min_interval=60, reserve=3,
             print(f"{minute_label} No stats from API-Football yet. {left}", flush=True)
         else:
             snapshot = Snapshot(played_seconds, minute_label, home_stats, away_stats)
-            for alert in tracker.add_snapshot(snapshot):
-                if wants_alert(preference, alert.side):
-                    message = describe(alert, names[alert.side])
-                    notify("Pulse", message)
-                    with log_path.open("a") as f:
-                        f.write(json.dumps({"alert": message, "minute": minute_label}) + "\n")
-
             h, a = home_stats, away_stats
-            print(f"{minute_label} {home_name} shots {h.shots} corners {h.corners} poss {h.possession}% | "
-                  f"{away_name} shots {a.shots} corners {a.corners} poss {a.possession}%  {left}", flush=True)
+            print(status_line(minute_label, names, h, a, left), flush=True)
+
+            alerts = []
+            for m, t in trackers.items():
+                alerts += [(m, a) for a in t.add_snapshot(snapshot)]
+            if on_update:
+                on_update(fixture, remaining, {m: t.windows() for m, t in trackers.items()})
+            for m, alert in alerts:
+                n = writers[m].write(alert, names)
+                if on_alert:
+                    on_alert(alert, n)
+                if desktop and m == desktop_window and wants_alert(preference, alert):
+                    notify(n)
+                with log_path.open("a") as f:
+                    f.write(json.dumps({"alert": n.kind, "window": m, "side": alert.side,
+                                        "title": n.title, "subtitle": n.subtitle, "body": n.body,
+                                        "minute": minute_label}) + "\n")
             with log_path.open("a") as f:
                 f.write(json.dumps({
                     "minute": minute_label,
@@ -199,16 +258,51 @@ def run(fixture_id, preference, min_interval=60, reserve=3,
         sleep(next_interval(status, elapsed, remaining, min_interval, reserve))
 
 
+def demo():
+    """Show one of each alert style with made-up numbers. Uses no requests."""
+    names = {"home": "Arsenal", "away": "Manchester United"}
+    writer = MessageWriter()
+
+    def window(**kw):
+        values = dict(shots=0, corners=0, possession=None, fouls=0, yellow_cards=0,
+                      red_cards=0, offsides=0, seconds=600)
+        values.update(kw)
+        return Window(**values)
+
+    calm = window()
+    examples = [
+        Alert(MOMENTUM, "home", "23'", {"home": window(shots=5, corners=3), "away": calm}, ["shots", "corners"]),
+        Alert(MOMENTUM, "home", "41'", {"home": window(shots=5, possession=72), "away": calm}, ["shots", "possession"]),
+        Alert(MOMENTUM, "home", "58'", {"home": window(shots=8, possession=78), "away": calm}, ["shots", "possession"]),
+        Alert(SPICY, None, "64'", {"home": window(fouls=3, yellow_cards=1),
+                                     "away": window(fouls=2, red_cards=1)}, ["red_cards", "fouls"]),
+        Alert(NOT_LOCKED_IN, "away", "71'", {"home": calm, "away": window(offsides=2)}, ["offsides"]),
+    ]
+    print(status_line("58'", names, TeamStats(14, 6, 61.0, 7, 1, 0, 1),
+                      TeamStats(5, 2, 39.0, 11, 2, 0, 3), "71 requests left today"))
+    for alert in examples:
+        notify(writer.write(alert, names))
+        time.sleep(2)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Notify when a team gets momentum in a live match.")
-    parser.add_argument("--fixture", type=int, required=True, help="API-Football fixture id")
+    parser.add_argument("--demo", action="store_true", help="preview every alert style (no requests)")
+    parser.add_argument("--fixture", type=int, help="API-Football fixture id")
     parser.add_argument("--team", choices=["home", "away", "both"], default="both",
                         help="which team to get alerts for")
+    parser.add_argument("--window", type=int, choices=[5, 10, 15], default=DEFAULT_WINDOW,
+                        help="minutes each rule looks back over")
     parser.add_argument("--interval", type=int, default=60,
                         help="seconds between checks during play (minimum 60)")
     args = parser.parse_args()
+    if args.demo:
+        demo()
+        return
+    if args.fixture is None:
+        parser.error("--fixture is required (or use --demo)")
     try:
-        run(args.fixture, args.team, min_interval=max(60, args.interval))
+        run(args.fixture, args.team, min_interval=max(60, args.interval), windows=(args.window,))
     except KeyboardInterrupt:
         print("\nStopped.")
 
